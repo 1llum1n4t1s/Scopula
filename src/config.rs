@@ -54,7 +54,9 @@ pub struct Config {
     pub cap_gib: u64,
     /// 掃除後もこれを超える target があれば終了コード 1。
     pub warn_gib: u64,
-    /// 探索から外すフォルダー（接頭辞一致）。指定すると既定の一覧を置き換える。
+    /// 固定の除外（`.git`・`node_modules`・ごみ箱の下）に加えて、探索から外すフォルダー
+    /// （区切り境界での接頭辞一致、大小文字は区別しない）。書いたままの形と、存在すれば実体のパス
+    /// （ジャンクション・subst・8.3 短縮名を解決した形）の両方で照合する。
     pub exclude: Vec<String>,
     /// es.exe のパス。空なら PATH 上の `es.exe`、なければ WinGet の既定位置
     /// （`%LOCALAPPDATA%\Microsoft\WinGet\Packages\voidtools.Everything.Cli_*`）。
@@ -106,19 +108,20 @@ impl Default for Config {
 impl Config {
     pub fn limits(&self) -> Limits {
         Limits {
-            recent_secs: self.recent_hours * 3600,
-            legacy_secs: self.legacy_days * DAY,
-            incremental_secs: self.incremental_days * DAY,
-            unit_secs: self.unit_days * DAY,
-            seed_secs: self.seed_days * DAY,
-            tmp_secs: self.tmp_days * DAY,
-            stale_profile_secs: self.stale_profile_days * DAY,
-            cap_bytes: self.cap_gib * GIB,
+            // 巨大な値で折り返すと消す側へ倒れるため、上限で止める（どの閾値も大きいほど保守側）。
+            recent_secs: self.recent_hours.saturating_mul(3600),
+            legacy_secs: self.legacy_days.saturating_mul(DAY),
+            incremental_secs: self.incremental_days.saturating_mul(DAY),
+            unit_secs: self.unit_days.saturating_mul(DAY),
+            seed_secs: self.seed_days.saturating_mul(DAY),
+            tmp_secs: self.tmp_days.saturating_mul(DAY),
+            stale_profile_secs: self.stale_profile_days.saturating_mul(DAY),
+            cap_bytes: self.cap_gib.saturating_mul(GIB),
         }
     }
 
     pub fn warn_bytes(&self) -> u64 {
-        self.warn_gib * GIB
+        self.warn_gib.saturating_mul(GIB)
     }
 
     /// 設定の食い違いの警告（実行は止めない）。

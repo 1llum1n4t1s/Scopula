@@ -6,7 +6,7 @@ mod graph;
 use crate::config::Limits;
 use crate::scan::{Node, ProfileUnits, is_legacy_build_name};
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -90,6 +90,18 @@ pub fn lock_paths(root: &Node) -> Vec<PathBuf> {
 /// 直近 `recent_secs` 以内に更新されたファイルがあるか。
 pub fn is_recent(root: &Node, now: SystemTime, limits: &Limits) -> bool {
     !root.older_than(now, limits.recent_secs)
+}
+
+/// 最新の更新時刻が `now` より未来なら、その時刻のファイルを直下に持つフォルダー（走査済みの木から辿る）。
+pub fn future_dir(root: &Node, now: SystemTime) -> Option<&Path> {
+    if root.newest <= now {
+        return None;
+    }
+    let mut n = root;
+    while let Some(c) = n.children.iter().find(|c| c.newest == n.newest) {
+        n = c;
+    }
+    Some(&n.path)
 }
 
 fn item(rule: Rule, n: &Node) -> Item {
@@ -225,6 +237,8 @@ pub fn plan_target(
                 .iter()
                 .position(|r| r.path == p.path)
                 .is_some_and(|i| in_use[i]);
+        // 読めない P が1つでもあれば、target 全体で R1 を実行しない（指紋を渡さない）。
+        let u = u.filter(|_| broken.is_empty());
         plan_profile(p, u, used, now, limits, &mut items);
     }
     if broken.is_empty() {

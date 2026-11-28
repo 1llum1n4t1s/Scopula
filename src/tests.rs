@@ -9,10 +9,18 @@ use std::time::Duration;
 const DAY: u64 = 86_400;
 const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n";
 
+/// PID の再利用で前回の残りと重ならないよう、プロセスで最初に取った UNIX 時刻（ナノ秒）を名前に含める。
 fn fixture(name: &str) -> PathBuf {
+    static START: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    let t = START.get_or_init(|| {
+        SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    });
     let d = std::env::temp_dir()
         .join("scopula-tests")
-        .join(format!("{}-{name}", std::process::id()));
+        .join(format!("{}-{t}-{name}", std::process::id()));
     fs::create_dir_all(&d).unwrap();
     d
 }
@@ -163,6 +171,91 @@ fn prunletが固まったら打ち切り_ambiguousで実行全体を止め_次�
     // 中断後はロックが解放されている（2つ目はもちろん、1つ目の P も取れる）。
     assert!(scan::acquire_locks(&[t2.join("debug/.cargo-lock")]).is_ok());
     assert!(scan::acquire_locks(&[t1.join("debug/.cargo-lock")]).is_ok());
+}
+
+#[test]
+fn 分割の応答に項目のambiguousがあれば次の分割を呼ばず実行全体を止める() {
+    let b = fixture("main-item-ambiguous");
+    let t = make_target(&b, "a");
+    put(&t.join("debug/incremental/y/s.bin"), 10 * DAY, &[0u8; 1000]);
+    let dir = real(&t.join("debug/incremental/x"));
+    let response =
+        serde_json::json!({"items": [{"kind": "directory", "path": dir, "status": "ambiguous"}]});
+    fs::write(b.join("response.json"), response.to_string()).unwrap();
+    let body = format!("type \"{}\"", b.join("response.json").display());
+    let (mut cfg, calls) = fake_cfg(&b, &body, 600);
+    // 1件ずつに分割し、2つの項目が2つの分割になるようにする。
+    cfg.prunlet_batch = 1;
+    let (reports, aborted) = run_all(&b, &cfg, &[t], disabled);
+    assert_eq!(reports[0].items.len(), 2);
+    assert_eq!(reports[0].statuses.ambiguous, 1);
+    assert!(aborted.is_some(), "実行全体を止める");
+    assert_eq!(
+        fs::read_to_string(calls)
+            .unwrap()
+            .matches("--paths-file")
+            .count(),
+        1,
+        "ambiguous の後の分割は呼ばない"
+    );
+}
+
+#[test]
+fn 一時フォルダーを作れなければ全項目をfailedとして数え_prunletを呼ばない() {
+    let b = fixture("main-no-run-dir");
+    let t = make_target(&b, "a");
+    // run_all の一時フォルダー（base\run）の場所にファイルを置き、作れなくする。
+    put(&b.join("run"), 0, b"x");
+    let (cfg, calls) = fake_cfg(&b, "echo {}", 600);
+    let (reports, aborted) = run_all(&b, &cfg, &[t], disabled);
+    assert!(aborted.is_none(), "failed では止めない");
+    assert_eq!(reports[0].items.len(), 1);
+    assert_eq!(reports[0].statuses.failed, 1);
+    assert_eq!(reports[0].deleted_bytes, 0);
+    assert!(!calls.exists(), "Prunlet を呼ばない");
+}
+
+#[test]
+fn 浅い走査で読めなければpなしにせず走査エラーとして見送る() {
+    let b = fixture("main-shallow-missing");
+    // 探索の後に消えた target（読めない）。
+    let t = b.join("gone/target");
+    let (cfg, calls) = fake_cfg(&b, "echo {}", 600);
+    let (reports, aborted) = run_all(&b, &cfg, std::slice::from_ref(&t), disabled);
+    assert!(aborted.is_none());
+    let r = &reports[0];
+    assert_eq!(r.skipped.as_deref(), Some("走査エラー 1 件"));
+    assert_eq!(r.scan_errors, 1);
+    assert_eq!(r.unreadable, vec![t.display().to_string()]);
+    assert!(r.items.is_empty());
+    assert!(!calls.exists());
+}
+
+#[test]
+fn 更新が直近または未来のtargetは理由を分けて見送る() {
+    let b = fixture("main-recent");
+    let recent = make_target(&b, "recent");
+    put(&recent.join("debug/build/x/f"), 600, b"x");
+    let future = make_target(&b, "future");
+    let f = future.join("debug/build/y/f");
+    put(&f, 0, b"x");
+    File::options()
+        .write(true)
+        .open(&f)
+        .unwrap()
+        .set_modified(SystemTime::now() + Duration::from_secs(DAY))
+        .unwrap();
+    let (cfg, calls) = fake_cfg(&b, "echo {}", 600);
+    let (reports, aborted) = run_all(&b, &cfg, &[recent, future.clone()], disabled);
+    assert!(aborted.is_none());
+    assert_eq!(
+        reports[0].skipped.as_deref(),
+        Some("直近2時間以内に更新あり")
+    );
+    let why = reports[1].skipped.as_deref().unwrap();
+    let dir = future.join(r"debug\build\y").display().to_string();
+    assert_eq!(why, format!("未来の更新時刻のファイルあり（{dir} の下）"));
+    assert!(!calls.exists());
 }
 
 #[test]

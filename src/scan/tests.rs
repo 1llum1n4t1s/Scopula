@@ -1,13 +1,21 @@
 //! ロック（M2）の取り方を、実ファイルの `LockFileEx` で確かめる。
-//! 疑似データは `%TEMP%\scopula-tests\<pid>-<名前>` に作り、テストでは削除しない。
+//! 疑似データは `%TEMP%\scopula-tests\<pid>-<時刻>-<名前>` に作り、テストでは削除しない。
 
 use super::*;
 use std::fs;
 
+/// PID の再利用で前回の残りと重ならないよう、プロセスで最初に取った UNIX 時刻（ナノ秒）を名前に含める。
 fn fixture(name: &str) -> PathBuf {
+    static START: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    let t = START.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    });
     let d = std::env::temp_dir()
         .join("scopula-tests")
-        .join(format!("{}-{name}", std::process::id()));
+        .join(format!("{}-{t}-{name}", std::process::id()));
     fs::create_dir_all(&d).unwrap();
     d
 }

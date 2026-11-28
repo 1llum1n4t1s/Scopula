@@ -24,4 +24,8 @@ log_keep_days = 30
 
 `prunlet_exe`・`prunlet_config` は、既定の場所へ置いてあれば書く必要はありません。別の場所に置いたときだけ、コメントを外して絶対パスで書いてください。
 
+`exclude` は、固定で外す場所（`.git`・`node_modules`・ごみ箱の下）に加えて外すフォルダーです（置き換えではありません）。書いたままの形に加えて、ジャンクション・subst・8.3 短縮名を解決した実体のパスでも照合し、大文字小文字は非 ASCII 文字も含めて区別しません。実体への解決は絶対パスで書いた除外だけに行うので、`exclude` は絶対パスで書いてください。
+
+時間・日数・容量に極端に大きい値を書いた場合は、折り返さずに表せる上限の値として扱います。
+
 es.exe は、`es_path` → PATH → `%LOCALAPPDATA%\Microsoft\WinGet\Packages\voidtools.Everything.Cli_*` の順に探します。

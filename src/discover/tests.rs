@@ -1,15 +1,23 @@
 //! target の探索（B1・L2・L3）の判定を確かめる。
-//! 疑似データは `%TEMP%\scopula-tests\<pid>-<名前>` に作り、テストでは削除しない。
+//! 疑似データは `%TEMP%\scopula-tests\<pid>-<時刻>-<名前>` に作り、テストでは削除しない。
 
 use super::*;
 
 const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n";
 const UV_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by uv.\n";
 
+/// PID の再利用で前回の残りと重ならないよう、プロセスで最初に取った UNIX 時刻（ナノ秒）を名前に含める。
 fn fixture(name: &str) -> PathBuf {
+    static START: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    let t = START.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    });
     let d = std::env::temp_dir()
         .join("scopula-tests")
-        .join(format!("{}-{name}", std::process::id()));
+        .join(format!("{}-{t}-{name}", std::process::id()));
     fs::create_dir_all(&d).unwrap();
     d
 }

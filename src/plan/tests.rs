@@ -1,5 +1,5 @@
 //! R1〜R6 の選別を、一時フォルダーに作った疑似 target（実ファイルと更新時刻）で確かめる。
-//! 疑似 target は `%TEMP%\scopula-tests\<pid>-<名前>` に作り、テストでは削除しない（後で Prunlet で消す）。
+//! 疑似 target は `%TEMP%\scopula-tests\<pid>-<時刻>-<名前>` に作り、テストでは削除しない（後で Prunlet で消す）。
 
 use super::*;
 use crate::scan::{
@@ -12,10 +12,18 @@ use std::time::Duration;
 const DAY: u64 = 86_400;
 const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n";
 
+/// PID の再利用で前回の残りと重ならないよう、プロセスで最初に取った UNIX 時刻（ナノ秒）を名前に含める。
 fn fixture(name: &str) -> PathBuf {
+    static START: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    let t = START.get_or_init(|| {
+        SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    });
     let d = std::env::temp_dir()
         .join("scopula-tests")
-        .join(format!("{}-{name}", std::process::id()));
+        .join(format!("{}-{t}-{name}", std::process::id()));
     fs::create_dir_all(&d).unwrap();
     d
 }
@@ -297,6 +305,10 @@ fn 壊れた指紋はその_targetのr1とr3を実行せず警告する() {
                 "{\"deps\":[]}",
             );
         }
+        // 壊れていない別の P も、同じ target にある限り R1 を計画しない。
+        lock(&b, "release", DAY);
+        unit(&b, "release", "ok", "eeeeeeeeeeeeeee4", 4, &[], DAY);
+        put(&b, "release/deps/a", 20 * DAY, 10);
         let r = run(&b, u64::MAX);
         assert!(r.items.is_empty(), "{name}: {:?}", r.items);
         assert_eq!(r.warnings.len(), 1, "{name}");

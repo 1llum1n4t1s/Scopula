@@ -187,6 +187,18 @@ fn skipped(path: &Path, total: u64, why: String) -> TargetReport {
     }
 }
 
+/// 走査で読めない項目があった target の見送り（読めなかったパスの先頭を残す）。
+fn scan_error_skip(path: &Path, total: u64, errors: &scan::ScanErrors) -> TargetReport {
+    let mut r = skipped(path, total, format!("走査エラー {} 件", errors.count));
+    r.scan_errors = errors.count;
+    r.unreadable = errors
+        .first
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    r
+}
+
 fn rule_counts(items: &[plan::Item]) -> Vec<RuleCount> {
     [Rule::R1, Rule::R2, Rule::R3, Rule::R4, Rule::R5, Rule::R6]
         .into_iter()
@@ -216,7 +228,13 @@ struct Ctx<'a> {
 /// ロックは関数の終わり（エラー・panic を含む）で解放される。
 fn process_target(idx: usize, path: &Path, ctx: &Ctx) -> TargetReport {
     // P を見つけるための浅い走査（サイズは要らない）で、全 P のロックを取る。
-    let shallow = scan::scan_dir(path, 0, 2, &mut scan::ScanErrors::default());
+    let mut shallow_errors = scan::ScanErrors::default();
+    let shallow = scan::scan_dir(path, 0, 2, &mut shallow_errors);
+    if shallow_errors.count > 0 {
+        // 読めない所に P があるかもしれない（ロックを取れない P が計画に入り得る）ので、
+        // 「P なし」とせず見送る。浅い走査のサイズは一部だけなので合計は 0 とする。
+        return scan_error_skip(path, 0, &shallow_errors);
+    }
     if plan::profile_dirs(&shallow).is_empty() {
         // cargo の registry・git キャッシュなど、P を持たない target は走査も R4 もしない。
         return skipped(path, 0, "P なし".to_string());
@@ -230,17 +248,14 @@ fn process_target(idx: usize, path: &Path, ctx: &Ctx) -> TargetReport {
     let mut errors = scan::ScanErrors::default();
     let root = scan::scan_dir(path, 0, u32::MAX, &mut errors);
     if errors.count > 0 {
-        let mut r = skipped(path, root.size, format!("走査エラー {} 件", errors.count));
-        r.scan_errors = errors.count;
-        r.unreadable = errors
-            .first
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect();
-        return r;
+        return scan_error_skip(path, root.size, &errors);
     }
     if plan::is_recent(&root, now, &ctx.limits) {
-        let why = format!("直近{}時間以内に更新あり", ctx.limits.recent_secs / 3600);
+        // 未来の時刻のファイルは、その時刻まで毎回見送られる。原因を探せるよう理由を分ける。
+        let why = match plan::future_dir(&root, now) {
+            Some(dir) => format!("未来の更新時刻のファイルあり（{} の下）", dir.display()),
+            None => format!("直近{}時間以内に更新あり", ctx.limits.recent_secs / 3600),
+        };
         return skipped(path, root.size, why);
     }
     let trash = (ctx.trash_of)(path);
@@ -272,30 +287,47 @@ fn process_target(idx: usize, path: &Path, ctx: &Ctx) -> TargetReport {
     if ctx.dry_run {
         r.deleted_bytes = r.planned_bytes;
     } else if !planned.items.is_empty() {
-        apply(idx, &mut r, &trash, ctx);
+        apply(idx, &mut r, &planned.items, &trash, ctx);
     }
     r.remaining_bytes = r.total_bytes.saturating_sub(r.deleted_bytes);
     r
 }
 
 /// 計画した項目を Prunlet で削除し、結果を削除量と状態ごとの件数へ反映する（ロック保持中）。
-fn apply(idx: usize, r: &mut TargetReport, trash: &trash::Trash, ctx: &Ctx) {
-    let paths: Vec<PathBuf> = r.items.iter().map(|i| PathBuf::from(&i.path)).collect();
-    let results = prune::delete_paths(ctx.cfg, &ctx.run_dir, &idx.to_string(), &paths, ctx.logger);
+/// パスは計画の `PathBuf` をそのまま使い、表示用の文字列から作り直さない。
+fn apply(idx: usize, r: &mut TargetReport, items: &[plan::Item], trash: &trash::Trash, ctx: &Ctx) {
+    // UTF-16 として不正な名前は、置換した別名が削除要求に入らないよう Prunlet へ渡さず failed にする。
+    let (sendable, unsendable): (Vec<&plan::Item>, Vec<&plan::Item>) =
+        items.iter().partition(|i| i.path.to_str().is_some());
+    let paths: Vec<PathBuf> = sendable.iter().map(|i| i.path.clone()).collect();
+    let mut results =
+        prune::delete_paths(ctx.cfg, &ctx.run_dir, &idx.to_string(), &paths, ctx.logger);
     let status: HashMap<String, &str> = results
         .iter()
         .map(|x| (key(&x.path), x.status.as_str()))
         .collect();
-    r.deleted_bytes = r
-        .items
+    r.deleted_bytes = sendable
         .iter()
         .filter(|i| {
-            status
-                .get(&key(&i.path))
+            i.path
+                .to_str()
+                .and_then(|p| status.get(&key(p)))
                 .is_some_and(|s| prune::is_deleted(s))
         })
         .map(|i| i.bytes)
         .sum();
+    for i in unsendable {
+        let shown = i.path.display().to_string();
+        ctx.logger.line(&format!(
+            "Prunlet へ渡せない名前のため failed（削除しない）: {shown}"
+        ));
+        r.warnings
+            .push(format!("Prunlet へ渡せない名前のため削除しません: {shown}"));
+        results.push(prune::ItemResult {
+            path: shown,
+            status: "failed".to_string(),
+        });
+    }
     r.statuses = Statuses::of(&results);
     if trash.may_delete() && r.statuses.recycled > 0 {
         r.warnings.push(format!(
@@ -346,15 +378,17 @@ fn log_target(logger: &Logger, r: &TargetReport, dry_run: bool, warn: u64) {
 
 fn sweep(args: &SweepArgs, home_override: Option<&Path>) -> ExitCode {
     let home = config::home_dir(home_override);
+    let run_id = log::new_run_id();
+    // 窓なしで起動されると標準エラーは残らないので、設定より先にロガーを作り、読み込みの失敗もログへ書く。
+    let logger = Logger::new(home.join("logs"), run_id.clone());
     let cfg = match Config::load(&home.join("config.toml")) {
         Ok(c) => c,
         Err(e) => {
+            logger.line(&format!("設定を読めません: {e}"));
             eprintln!("設定を読めません: {e}");
             return ExitCode::from(2);
         }
     };
-    let run_id = log::new_run_id();
-    let logger = Logger::new(home.join("logs"), run_id.clone());
     let run_dir = std::env::temp_dir().join("scopula").join(&run_id);
     let mode = if args.dry_run { "dry-run" } else { "実行" };
     logger.line(&format!("開始 ({mode})"));
@@ -387,10 +421,13 @@ fn sweep(args: &SweepArgs, home_override: Option<&Path>) -> ExitCode {
 }
 
 /// target を順に処理する。Prunlet の結果が不明（`ambiguous`）になったら、そこで止めて理由を返す。
+/// 途中で強制終了されても削除済みのパスが残るよう、target を処理し終えるたびにログへ書く。
 fn process_all(targets: &[PathBuf], ctx: &Ctx) -> (Vec<TargetReport>, Option<String>) {
+    let warn = ctx.cfg.warn_bytes();
     let mut reports = Vec::new();
     for (idx, t) in targets.iter().enumerate() {
         let r = process_target(idx, t, ctx);
+        log_target(ctx.logger, &r, ctx.dry_run, warn);
         let stop = r.statuses.ambiguous > 0;
         reports.push(r);
         if stop {
@@ -436,9 +473,6 @@ fn run_sweep(
     };
     let warn = cfg.warn_bytes();
     let (reports, aborted) = process_all(&found.targets, &ctx);
-    for r in &reports {
-        log_target(logger, r, args.dry_run, warn);
-    }
     if let Some(why) = &aborted {
         logger.line(&format!("中断: {why}"));
         eprintln!("中断: {why}");

@@ -160,18 +160,23 @@ fn run_prunlet(cfg: &Config, json: &Path) -> Result<String, BatchError> {
     Ok(text)
 }
 
+/// パスの一覧を JSON に書く。UTF-16 として不正な名前があれば、置換した別名を渡さないよう書かずに失敗にする。
 fn write_list(json: &Path, paths: &[PathBuf]) -> Result<(), String> {
-    let list: Vec<String> = paths
+    let list: Vec<&str> = paths
         .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
+        .map(|p| {
+            p.to_str()
+                .ok_or_else(|| format!("Prunlet へ渡せない名前です: {}", p.display()))
+        })
+        .collect::<Result<_, _>>()?;
     let text = serde_json::to_string(&list).map_err(|e| e.to_string())?;
     fs::write(json, text).map_err(|e| format!("{}: {e}", json.display()))
 }
 
 /// `paths` を Prunlet で削除し、項目ごとの結果を返す。`failed`・`ambiguous` は記録するだけで再送しない。
 /// 失敗した分割の項目には、その状態（`failed`・`ambiguous`）を合成して返す。
-/// 打ち切りが出たら、残りの分割は実行しない。
+/// 一時フォルダーを作れなければ、Prunlet を呼ばずに全項目を `failed` として返す。
+/// `ambiguous`（打ち切り・読めない出力・Prunlet が項目に返したもの）が出たら、残りの分割は実行しない。
 /// 一時フォルダー（`run_dir`）は呼び出し側が最後に `cleanup_run_dir` で消す。
 pub fn delete_paths(
     cfg: &Config,
@@ -183,10 +188,11 @@ pub fn delete_paths(
     let mut results = Vec::new();
     if let Err(e) = fs::create_dir_all(run_dir) {
         log.line(&format!(
-            "一時フォルダーを作れません: {}: {e}",
+            "一時フォルダーを作れません（{} 件を failed、再送しない）: {}: {e}",
+            paths.len(),
             run_dir.display()
         ));
-        return results;
+        return synthesize(paths, "failed");
     }
     for (i, batch) in split_batches(paths, cfg.prunlet_batch, MAX_JSON_BYTES)
         .iter()
@@ -210,7 +216,15 @@ pub fn delete_paths(
                 {
                     log.line(&format!("Prunlet {}: {}", r.status, r.path));
                 }
+                let ambiguous = items.iter().any(|r| r.status == "ambiguous");
                 results.extend(items);
+                if ambiguous {
+                    // 削除されたか分からない項目がある。残りの分割は実行しない。
+                    log.line(&format!(
+                        "Prunlet 分割{i} に ambiguous があるため、残りの分割を実行しません"
+                    ));
+                    break;
+                }
             }
             Err(e) => {
                 log.line(&format!(
@@ -219,10 +233,7 @@ pub fn delete_paths(
                     batch.len(),
                     e.message()
                 ));
-                results.extend(batch.iter().map(|p| ItemResult {
-                    path: p.to_string_lossy().into_owned(),
-                    status: e.status().to_string(),
-                }));
+                results.extend(synthesize(batch, e.status()));
                 if matches!(e, BatchError::Ambiguous(_)) {
                     break;
                 }
@@ -230,6 +241,17 @@ pub fn delete_paths(
         }
     }
     results
+}
+
+/// Prunlet の結果が無い項目に、状態を合成する（表示用のパス）。
+fn synthesize(paths: &[PathBuf], status: &str) -> Vec<ItemResult> {
+    paths
+        .iter()
+        .map(|p| ItemResult {
+            path: p.to_string_lossy().into_owned(),
+            status: status.to_string(),
+        })
+        .collect()
 }
 
 /// 実行用の一時フォルダーと `extra`（古いログなど）を Prunlet で1回だけ消す（一覧自身も同じ削除で消える）。
@@ -259,6 +281,17 @@ pub fn stale_run_dirs(parent: &Path, current: &Path) -> Vec<PathBuf> {
 pub fn cleanup_run_dir(cfg: &Config, run_dir: &Path, extra: &[PathBuf], log: &Logger) {
     let mut targets: Vec<PathBuf> = vec![run_dir.to_path_buf()];
     targets.extend(extra.iter().cloned());
+    // 文字列にできない名前は、置換した別名を渡さないよう除き、残りだけを消す（1件で全体を止めない）。
+    targets.retain(|p| {
+        let ok = p.to_str().is_some();
+        if !ok {
+            log.line(&format!(
+                "後片付けから外します（Prunlet へ渡せない名前）: {}",
+                p.display()
+            ));
+        }
+        ok
+    });
     let json = run_dir.join("cleanup.json");
     let result = fs::create_dir_all(run_dir)
         .map_err(|e| BatchError::Failed(e.to_string()))

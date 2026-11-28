@@ -16,10 +16,28 @@ pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const WALK_SKIP: [&str; 3] = [".git", "node_modules", "$recycle.bin"];
 
 /// 正規化して比べるための小文字・バックスラッシュ区切りの文字列。
+/// NTFS は非 ASCII 文字の大小も区別しないため、Unicode の小文字化にそろえる。
 fn norm(p: &str) -> String {
-    p.replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase()
+    p.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
+/// 設定の除外を、書いたままの形に加えて、`resolve` で実体へ解決できた形も含む一覧にする。
+/// 候補は実体側のパスで来るため、ジャンクション・subst・8.3 短縮名で書いた除外も効かせる。
+/// 書いたままの形は必ず残す（保護を弱めない）。実行ごとに1回だけ呼ぶ。
+fn expand_excludes(exclude: &[String], resolve: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let mut out = exclude.to_vec();
+    out.extend(exclude.iter().filter_map(|e| resolve(e)));
+    out
+}
+
+/// 除外の実体のパス。リンク自体を書くことがあるので、リンクも実体へ解決する。
+/// 相対パスは作業フォルダー基準で別の場所を指すため解決しない（書いたままの形の照合だけ残る）。
+fn resolve_exclude(e: &str) -> Option<String> {
+    if !Path::new(e).is_absolute() {
+        return None;
+    }
+    let real = fs::canonicalize(e).ok()?;
+    Some(strip_verbatim(&real.to_string_lossy()))
 }
 
 fn under(path: &str, prefix: &str) -> bool {
@@ -148,6 +166,8 @@ pub fn find_with_everything(cfg: &Config, run_dir: &Path) -> Result<Vec<PathBuf>
             Some(s) => break s,
             None if Instant::now() > deadline => {
                 let _ = child.kill();
+                // 終了を待ち、直後の一時フォルダーの片付けで es-result.json が掴まれたままにならないようにする。
+                let _ = child.wait();
                 return Err("es が応答しません（待ち時間切れ）".to_string());
             }
             None => std::thread::sleep(Duration::from_millis(100)),
@@ -199,14 +219,15 @@ pub struct Discovered {
 
 /// 探索の入口。`roots` があれば走査、なければ Everything。
 pub fn discover(cfg: &Config, roots: &[PathBuf], run_dir: &Path) -> Result<Discovered, String> {
+    let exclude = expand_excludes(&cfg.exclude, resolve_exclude);
     let candidates = if roots.is_empty() {
         find_with_everything(cfg, run_dir)?
     } else {
-        find_by_walk(roots, &cfg.exclude)
+        find_by_walk(roots, &exclude)
     };
     let count = candidates.len();
     Ok(Discovered {
-        targets: select_targets(candidates, &cfg.exclude, resolve_real, is_target_dir),
+        targets: select_targets(candidates, &exclude, resolve_real, is_target_dir),
         candidates: count,
     })
 }

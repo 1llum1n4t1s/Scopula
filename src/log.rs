@@ -77,7 +77,9 @@ impl Logger {
         let path = self.dir.join(format!("scopula-{date}.log"));
         let result = fs::create_dir_all(&self.dir).and_then(|_| {
             let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
-            writeln!(f, "{date} {time} [{}] {msg}", self.run_id)
+            // 同時に動く別プロセスと行が混ざらないよう、1行を組み立ててから1回で書く。
+            let text = format!("{date} {time} [{}] {msg}\n", self.run_id);
+            f.write_all(text.as_bytes())
         });
         if let Err(e) = result {
             eprintln!("ログを書けません ({}): {e}", path.display());
@@ -86,7 +88,7 @@ impl Logger {
 
     /// 保持日数より古いログファイル（削除は呼び出し側が Prunlet で行う）。
     pub fn expired_logs(&self, keep_days: u64) -> Vec<PathBuf> {
-        let limit = Duration::from_secs(keep_days * 86_400);
+        let limit = Duration::from_secs(keep_days.saturating_mul(86_400));
         let Ok(rd) = fs::read_dir(&self.dir) else {
             return Vec::new();
         };

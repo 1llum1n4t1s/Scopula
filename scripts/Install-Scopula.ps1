@@ -33,13 +33,17 @@ $ErrorActionPreference = 'Stop'
 $preview = $DryRun.IsPresent -or $WhatIfPreference
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$cargoTarget = [System.IO.Path]::GetFullPath($CargoTargetDirectory)
-$installDir = [System.IO.Path]::GetFullPath($InstallDirectory)
+# 相対パスは PowerShell の現在の場所（$PWD）を基準に解決する（GetFullPath はプロセスの作業フォルダー基準でずれる）。
+$cargoTarget = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CargoTargetDirectory)
+$installDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDirectory)
 $builtExe = Join-Path $cargoTarget 'release\scopula.exe'
 $installedExe = Join-Path $installDir 'scopula.exe'
 $configPath = Join-Path $installDir 'config.toml'
 $taskName = 'Scopula'
-$taskArgument = 'sweep --home "{0}"' -f $installDir
+# Windows の引数解析では閉じ引用符の直前の `\` が `"` をエスケープするため、末尾に続く `\` を2倍にする
+# （`D:\Tools\Scopula\` や `D:\` でも home が壊れないように。TrimEnd は `D:\` を `D:` にするので使わない）。
+$homeArgument = $installDir -replace '(\\+)$', '$1$1'
+$taskArgument = 'sweep --home "{0}"' -f $homeArgument
 $user = '{0}\{1}' -f $env:USERDOMAIN, $env:USERNAME
 
 # 既定値のまま動くので、すべてコメントにしておく（変えたい項目だけ外す）。
@@ -72,6 +76,8 @@ if ($preview) {
 Write-Host ('1. release ビルド: CARGO_TARGET_DIR={0}' -f $cargoTarget)
 Write-Host ('   cargo build --release --locked  (作業フォルダー: {0})' -f $repoRoot)
 if (-not $preview) {
+    # 同じシェルで後に動かす cargo へ持ち越さないよう、元の値に戻す（未設定なら $null の代入で未設定に戻る）。
+    $previousCargoTarget = $env:CARGO_TARGET_DIR
     $env:CARGO_TARGET_DIR = $cargoTarget
     Push-Location $repoRoot
     try {
@@ -80,6 +86,7 @@ if (-not $preview) {
     }
     finally {
         Pop-Location
+        $env:CARGO_TARGET_DIR = $previousCargoTarget
     }
     if (-not (Test-Path -LiteralPath $builtExe)) { throw "ビルド成果物がありません: $builtExe" }
 }

@@ -13,10 +13,18 @@ use std::time::{Duration, SystemTime};
 const DAY: u64 = 86_400;
 const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n";
 
+/// PID の再利用で前回の残りと重ならないよう、プロセスで最初に取った UNIX 時刻（ナノ秒）を名前に含める。
 fn fixture(name: &str) -> PathBuf {
+    static START: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    let t = START.get_or_init(|| {
+        SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    });
     let d = std::env::temp_dir()
         .join("scopula-tests")
-        .join(format!("{}-{name}", std::process::id()));
+        .join(format!("{}-{t}-{name}", std::process::id()));
     fs::create_dir_all(&d).unwrap();
     d
 }
@@ -174,11 +182,9 @@ fn dry_runは見送りと削除予定を報告し_cargo以外のタグと_gitの
     let busy = find(&json, r"busy\target");
     assert!(busy["skipped"].as_str().unwrap().contains("2時間"));
     assert_eq!(busy["planned_bytes"], 0);
-    let log_dir = b.join("home/logs");
-    assert!(
-        fs::read_dir(log_dir).unwrap().next().is_some(),
-        "ログが残る"
-    );
+    let run_id = json["run_id"].as_str().unwrap();
+    let log = new_logs(&b);
+    assert!(log.contains(&format!("[{run_id}] 開始")), "{log}");
     let old = find(&json, r"old\target");
     if trash_blocks(&json) {
         // ごみ箱が有効な環境（CI のランナーなど）: 計画に進まず見送る。
@@ -342,4 +348,17 @@ fn 設定ファイルが壊れていれば終了コード2() {
     make_targets(&b);
     write_config(&b, "unknown_key = 1\n");
     assert_eq!(run_sweep(&b, &["--dry-run"]).status.code(), Some(2));
+    // 窓なしの起動では標準エラーが残らないので、理由はログに残す。
+    let log = new_logs(&b);
+    assert!(log.contains("設定を読めません"), "{log}");
+}
+
+/// テストが置いた 2020-01-01 のログ以外の、今回の実行が書いたログの中身。
+fn new_logs(base: &Path) -> String {
+    fs::read_dir(base.join("home/logs"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name() != "scopula-2020-01-01.log")
+        .map(|e| fs::read_to_string(e.path()).unwrap())
+        .collect()
 }

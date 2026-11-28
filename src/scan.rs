@@ -186,7 +186,7 @@ pub struct Unit {
     pub deps: Vec<u64>,
 }
 
-/// P 1つ分のユニット。形式が読めなければ `broken` に理由を入れ、その P の R1・R3 は実行しない。
+/// P 1つ分のユニット。形式が読めなければ `broken` に理由を入れ、その P を含む target 全体で R1・R3・R6 を実行しない。
 #[derive(Debug, Clone)]
 pub struct ProfileUnits {
     pub path: PathBuf,

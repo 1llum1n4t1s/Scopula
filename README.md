@@ -28,7 +28,7 @@ scopula sweep --home D:\x        # 設定・ログの置き場を変える（既
 - target は Everything の CLI（`es.exe`）で `CACHEDIR.TAG` を探して見つけます。応答しないときは終了コード 2 です。0 件のときは警告します。
 - target と認めるのは、`CACHEDIR.TAG` が cargo 製のフォルダーだけです。
 - `.git`・`node_modules` の下、ごみ箱の中、リンク（ジャンクション等）は対象外です。ほかに外したい場所は設定の `exclude` に書きます。
-- 窓を出さない作りのため、手で実行するとシェルが終了を待たず、出力を取りこぼすことがあります。`start /wait scopula sweep --dry-run` のようにするか、`scopula sweep --dry-run | more` のようにパイプへつないでください。
+- 窓を出さない作りのため、手で実行するとシェルが終了を待たず、出力を取りこぼすことがあります。`scopula sweep --dry-run | more` のようにパイプへつなぐか、`Start-Process -Wait -NoNewWindow scopula -ArgumentList 'sweep --dry-run'` で終了を待ってください（cmd では `start /wait scopula sweep --dry-run`）。
 
 ## 戻せるか（重要）
 

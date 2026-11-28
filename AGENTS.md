@@ -12,7 +12,7 @@ Rustの`target`フォルダーの古い成果物を定期的に掃除するCLI�
 - cargoのロック（P ごとの3種）は`scan::acquire_locks`で`File::try_lock`を使い、走査し直し・計画・削除が終わるまで保持する。ロックファイルは作らず、`share_mode(0)`で開かない（cargoを止めない）。
 - 窓を出さない。`#![windows_subsystem = "windows"]`で、子プロセスは`CREATE_NO_WINDOW`で起動し、コンソールからの起動時だけ`console.rs`で出力をつなぐ。
 - Cargo target・TEMP/TMP・fixtureはリポジトリ外の絶対パスへ置く。ビルドは`CARGO_TARGET_DIR=%TEMP%\scopula-build\target`（展開した絶対パス）を指定する。TEMP/TMPは上書き・未設定にしない。リポジトリ直下に`target`を作らない。
-- テストの疑似データは`%TEMP%\scopula-tests\<pid>-<名前>`に作り、テストでは削除しない。溜まったら`%TEMP%\scopula-tests`をPrunlet CLIで`delete --recursive`する。
+- テストの疑似データは`%TEMP%\scopula-tests\<pid>-<時刻>-<名前>`に作り、テストでは削除しない。溜まったら`%TEMP%\scopula-tests`をPrunlet CLIで`delete --recursive`する。
 - コードコメントは日本語。cccc（`cccc <パス>`の`cognitive`）が5以下で正規表現のない関数にはテストを書かない。
 
 ## トピック別の詳細
