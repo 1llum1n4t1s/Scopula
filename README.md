@@ -1,51 +1,48 @@
 # Scopula
 
-Rust の `target` フォルダーに溜まる古い成果物を、定期的に掃除する CLI です。Cargo は古い成果物を消さず、target の自動掃除もないため、toolchain の更新や Cargo.lock の変更のたびに世代が溜まります。Scopula は全ドライブの target を探し、使われていない古い世代だけを消します。削除は自分では行わず、Prunlet CLI に任せます。
+Rust の `target` に溜まる古い成果物を定期的に掃除する Windows 専用の CLI です。全ドライブの target を探し、使われていない古い世代だけを消します。削除は Prunlet CLI に任せます。
 
-Windows 専用です（レジストリ・ボリューム判定・Everything を使います）。
+## 導入
 
-## 入手とインストール
-
-配布用のバイナリはありません。リポジトリから、PowerShell 7 で導入スクリプトを実行します（ビルド・複製・設定の雛形・毎日 04:00 のタスク登録を行います）。
+配布バイナリはありません。PowerShell 7 でリポジトリの導入スクリプトを実行します。
 
 ```powershell
-.\scripts\Install-Scopula.ps1 -DryRun   # 登録せず内容だけを表示
-.\scripts\Install-Scopula.ps1           # 導入
+.\scripts\Install-Scopula.ps1 -DryRun   # 内容だけを表示
+.\scripts\Install-Scopula.ps1           # ビルド・複製・設定の雛形・タスク登録
 ```
 
-引数・タスクの内容・アンインストールは [導入・タスク](docs/readme/install-task.md) を参照してください。手でビルドするときは [CI とビルド](docs/readme/ci-and-build.md) を参照してください。
+- `-InstallDirectory`（既定 `%USERPROFILE%\.local\Scopula`）に exe・`config.toml`・`logs` を置き、`-CargoTargetDirectory`（既定 `%TEMP%\scopula-build\target`）でビルドします。既存の `config.toml` は上書きしません。
+- タスク `Scopula` を毎日 04:00（逃した回は次の機会）に本人の通常権限で登録します。上限2時間です。
+- 解除は `Unregister-ScheduledTask -TaskName Scopula -Confirm:$false`、フォルダーは Prunlet で `delete --recursive` します。
+- CI は `windows-latest` で fmt・clippy・test を流します。手でビルドするときは `CARGO_TARGET_DIR` をリポジトリ外に置きます。
 
 ## 使い方
 
 ```powershell
-scopula sweep --dry-run          # 何も消さず、削除予定と見送り理由だけを表示
-scopula sweep                    # 実際に掃除
-scopula sweep --root D:\work     # Everything を使わず、指定フォルダーの下を走査（複数指定可）
-scopula sweep --dry-run --json   # 結果を JSON で出力
-scopula sweep --home D:\x        # 設定・ログの置き場を変える（既定は %LOCALAPPDATA%\Scopula）
+scopula sweep --dry-run          # 削除予定と見送り理由だけを表示
+scopula sweep                    # 掃除
+scopula sweep --root D:\work     # Everything を使わず指定フォルダーを走査
+scopula sweep --dry-run --json   # JSON で出力
+scopula sweep --home D:\x        # 設定・ログの置き場（既定 %LOCALAPPDATA%\Scopula）
 ```
 
-- target は Everything の CLI（`es.exe`）で `CACHEDIR.TAG` を探して見つけます。応答しないときは終了コード 2 です。0 件のときは警告します。
-- target と認めるのは、`CACHEDIR.TAG` が cargo 製のフォルダーだけです。
-- `.git`・`node_modules` の下、ごみ箱の中、リンク（ジャンクション等）は対象外です。ほかに外したい場所は設定の `exclude` に書きます。
-- 窓を出さない作りのため、手で実行するとシェルが終了を待たず、出力を取りこぼすことがあります。`scopula sweep --dry-run | more` のようにパイプへつなぐか、`Start-Process -Wait -NoNewWindow scopula -ArgumentList 'sweep --dry-run'` で終了を待ってください（cmd では `start /wait scopula sweep --dry-run`）。
+- target は `es.exe` で cargo 製の `CACHEDIR.TAG` を探して見つけます。`.git`・`node_modules`・ごみ箱・リンクの下は対象外です。
+- 窓を出さないため、手で実行するときは `| more` か `Start-Process -Wait -NoNewWindow` で終了を待ってください。
+
+## 何を消すか
+
+`.cargo-lock` を持つフォルダー（P）ごとに判定します。R1 旧配置（7日）、R2 `incremental`（7日）、R3 使用中でない `build\<pkg>\<hash>`（7日）、R4 `target\tmp`（3日）、R5 80GiB 超過時の `incremental`・`build`、R6 30日古い P です。R3 は指紋の `deps` を最近のユニットから推移的にたどり、届くものを使用中とします。P 直下の exe・pdb・dll などは消しません。
+
+次の target はその回見送ります: P なし、ごみ箱が有効・判定不能、cargo が使用中、読めない項目がある、2時間以内（または未来）の更新がある。
 
 ## 戻せるか（重要）
 
-削除は、ごみ箱が無効なボリューム（`HKCU\...\Explorer\BitBucket\Volume\{GUID}` の `NukeOnDelete=1`、またはポリシー `NoRecycleFiles=1`）にある target に限ります。有効なボリューム、または判定できないボリュームの target は、その回は見送ります。**消したものは戻せません**（永久削除になります）。
+削除はごみ箱が無効（`NukeOnDelete=1` か `NoRecycleFiles=1`）なボリュームに限ります。**消したものは戻せません**。
 
-## 詳細
+## 設定・記録
 
-- [何を消すか（R1〜R6、使用中ユニットの判定）](docs/readme/rules-and-r3.md)
-- [見送りと Prunlet の打ち切り](docs/readme/skip-conditions.md)
-- [設定（config.toml）](docs/readme/config-options.md)
-- [記録・終了コード・一時ファイル](docs/readme/logs-and-exit-codes.md)
-- [導入・タスク・アンインストール](docs/readme/install-task.md)
-- [CI とビルド](docs/readme/ci-and-build.md)
-- 設計は [DESIGN.md](DESIGN.md)、変更履歴は [CHANGELOG.md](CHANGELOG.md)、開発者向けの規則は [AGENTS.md](AGENTS.md)
+`<home>\config.toml` で `recent_hours`・`*_days`・`cap_gib`・`warn_gib`・`exclude`（絶対パス）・`es_path`・`prunlet_exe`・`prunlet_config`・`prunlet_batch`・`prunlet_timeout_secs`（既定600）・`log_keep_days` を上書きできます。未知の項目はエラーです。
 
-終了コードは `0` 正常 / `1` 掃除後も警告上限を超える target がある / `2` 実行できなかった / `3` Prunlet の結果が不明で中断、です。
+ログは `<home>\logs\scopula-YYYY-MM-DD.log` です。終了コードは `0` 正常 / `1` 掃除後も `warn_gib` を超える target がある / `2` 実行できなかった / `3` Prunlet の結果が不明（打ち切りを含む）で中断、です。
 
-## ライセンス
-
-MIT（[LICENSE](LICENSE)）。
+設計は [DESIGN.md](DESIGN.md)、変更履歴は [CHANGELOG.md](CHANGELOG.md)、開発の規則は [AGENTS.md](AGENTS.md)。ライセンスは MIT（[LICENSE](LICENSE)）。
