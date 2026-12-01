@@ -13,7 +13,7 @@ Rustの`target`フォルダーの古い成果物を定期的に掃除するCLI�
 - 窓を出さない。`#![windows_subsystem = "windows"]`で、子プロセスは`CREATE_NO_WINDOW`で起動し、コンソールからの起動時だけ`console.rs`で出力をつなぐ。
 - Cargo target・TEMP/TMP・fixtureはリポジトリ外の絶対パスへ置く。ビルドは`CARGO_TARGET_DIR=%TEMP%\scopula-build\target`（展開した絶対パス）を指定する。TEMP/TMPは上書き・未設定にしない。リポジトリ直下に`target`を作らない。
 - テストの疑似データは`%TEMP%\scopula-tests\<pid>-<時刻>-<名前>`に作り、テストでは削除しない。溜まったら`%TEMP%\scopula-tests`をPrunlet CLIで`delete --recursive`する。
-- コードコメントは日本語。cccc（`cccc <パス>`の`cognitive`）が5以下で正規表現のない関数にはテストを書かない。
+- コードコメントは日本語。テストを書くかどうかは `refactor-tests` スキルの cccc 基準（同スキルの `scripts/cccc-table.ts` の `low` 列）に従う。
 
 ## トピック別の詳細
 
