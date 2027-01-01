@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [1.0.0] - 2027-01-01
+
 ### Added
 
 - Rust の `target` フォルダーの古い成果物を掃除する CLI `scopula sweep` を追加。全固定ドライブの target を探し、使われていない古い世代だけを削除対象にする（`--dry-run`・`--root`・`--json`・`--home` に対応）。
