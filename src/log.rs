@@ -86,7 +86,7 @@ impl Logger {
         }
     }
 
-    /// 保持日数より古いログファイル（削除は呼び出し側が Prunlet で行う）。
+    /// 保持日数より古いログファイル（削除は呼び出し側が行う）。
     pub fn expired_logs(&self, keep_days: u64) -> Vec<PathBuf> {
         let limit = Duration::from_secs(keep_days.saturating_mul(86_400));
         let Ok(rd) = fs::read_dir(&self.dir) else {

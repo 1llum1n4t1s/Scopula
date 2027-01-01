@@ -88,6 +88,14 @@ pub fn file_is_cargo_tag(path: &Path) -> bool {
     is_cargo_tag(&buf)
 }
 
+/// cargo が target の直下に書く `.rustc_info.json` か（先頭が `{"rustc_fingerprint":`）。
+pub fn file_is_rustc_info(path: &Path) -> bool {
+    let mut buf = Vec::new();
+    File::open(path).is_ok_and(|f| {
+        f.take(64).read_to_end(&mut buf).is_ok() && buf.starts_with(b"{\"rustc_fingerprint\":")
+    })
+}
+
 /// リンク（シンボリックリンク・ジャンクション）か。辿らない。
 pub fn is_link(md: &Metadata) -> bool {
     md.file_type().is_symlink() || md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0

@@ -1,17 +1,20 @@
-//! target フォルダーの探索。既定は Everything（es.exe）、`--root` 指定時はフォルダーの走査。
+//! target フォルダーの探索。固定ドライブ（`--root` 指定時はそのフォルダー）の下を自分で走査する。
+//! Everything は使わない（索引から target を除外する設定だと、黙って見つからなくなるため）。
 
 use crate::config::Config;
-use serde::Deserialize;
+use crate::trash::{self, Trash};
 use std::fs;
-use std::os::windows::fs::MetadataExt;
-use std::os::windows::process::CommandExt;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-/// 子プロセスの窓を出さない（タスクスケジューラーからの起動でも窓が出ないように）。
-pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// `GetDriveTypeW` の固定ドライブ。
+const DRIVE_FIXED: u32 = 3;
+/// 走査のスレッド数の上限。
+const MAX_THREADS: usize = 8;
+/// 全ドライブの走査で下りないフォルダーの環境変数（OS とインストール済みのプログラム）。
+const SYSTEM_DIR_VARS: [&str; 3] = ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)"];
 /// 走査で下りないフォルダー名。
 const WALK_SKIP: [&str; 3] = [".git", "node_modules", "$recycle.bin"];
 
@@ -56,13 +59,39 @@ pub fn is_excluded(path: &Path, exclude: &[String]) -> bool {
         || exclude.iter().any(|e| under(&p, &norm(e)))
 }
 
-/// cargo の target か。`CACHEDIR.TAG` の先頭に cargo の署名と「created by cargo」があること。
-/// （uv など他のツールの同名ファイルや、`debug` フォルダーの有無では判定しない。）
+/// cargo の target か。cargo 製の `CACHEDIR.TAG` があるか、cargo の `.rustc_info.json` があって直下に
+/// `.cargo-lock` を持つフォルダーがあること。cargo は target を自分で作ったときだけ `CACHEDIR.TAG` を書くので、
+/// 他のツールが先に作った target には無い。`--target-dir .` などで成果物が混ざったプロジェクトのルート、
+/// それらを束ねる親フォルダー、ドライブのルートは、利用者のファイルと区別できないので target としない。
+///（uv などの同名ファイルや、`debug` の有無だけでは判定しない。）
 pub fn is_target_dir(dir: &Path) -> bool {
-    crate::scan::file_is_cargo_tag(&dir.join("CACHEDIR.TAG"))
+    if crate::scan::file_is_cargo_tag(&dir.join("CACHEDIR.TAG")) {
+        return true;
+    }
+    dir.parent().is_some()
+        && !is_project(dir)
+        && crate::scan::file_is_rustc_info(&dir.join(".rustc_info.json"))
+        && has_child(dir, |c| c.join(".cargo-lock").is_file())
+        && !has_child(dir, is_project)
 }
 
-/// 候補（CACHEDIR.TAG のあるフォルダー）から、除外・重複・別の target の内側を除いて target を決める。
+/// プロジェクトのルートか。
+fn is_project(dir: &Path) -> bool {
+    ["Cargo.toml", ".git"].iter().any(|n| dir.join(n).exists())
+}
+
+/// 直下に、`f` に当てはまる（リンクでない）フォルダーがあるか。
+fn has_child(dir: &Path, f: impl Fn(&Path) -> bool) -> bool {
+    fs::read_dir(dir).is_ok_and(|rd| {
+        rd.map_while(Result::ok).any(|e| {
+            e.metadata()
+                .is_ok_and(|m| m.is_dir() && !crate::scan::is_link(&m))
+                && f(&e.path())
+        })
+    })
+}
+
+/// 候補のフォルダーから、除外・重複・別の target の内側を除いて target を決める。
 /// `resolve` は実体のパスへ直す（ジャンクション経由の別名を同一視するため。存在しなければ `None`）。
 pub fn select_targets(
     candidates: Vec<PathBuf>,
@@ -88,147 +117,137 @@ pub fn select_targets(
     out
 }
 
-#[derive(Deserialize)]
-struct EsRow {
-    filename: String,
+/// フォルダー1つを調べた結果。
+enum Visit {
+    Target,
+    /// 次に調べる子フォルダー。
+    Dirs(Vec<PathBuf>),
 }
 
-/// es.exe の JSON 出力から CACHEDIR.TAG の親フォルダーを取り出す。
-pub fn parse_es_output(text: &str) -> Result<Vec<PathBuf>, String> {
-    let text = text.trim_start_matches('\u{feff}').trim();
-    if text.is_empty() {
-        return Ok(Vec::new());
+fn visit(dir: &Path) -> io::Result<Visit> {
+    let mut marked = false;
+    let mut dirs = Vec::new();
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        let md = e.metadata()?;
+        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+        if !md.is_dir() {
+            marked |= name == "cachedir.tag" || name == ".rustc_info.json";
+        } else if !crate::scan::is_link(&md) && !WALK_SKIP.contains(&name.as_str()) {
+            dirs.push(e.path());
+        }
     }
-    let rows: Vec<EsRow> =
-        serde_json::from_str(text).map_err(|e| format!("es の出力を読めません: {e}"))?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|r| Path::new(&r.filename).parent().map(Path::to_path_buf))
-        .collect())
+    Ok(if marked && is_target_dir(dir) {
+        Visit::Target
+    } else {
+        Visit::Dirs(dirs)
+    })
 }
 
-/// PATH の中の `es.exe`。
-fn es_on_path() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|d| d.join("es.exe"))
-        .find(|p| p.is_file())
+/// 走査の結果。
+#[derive(Debug, Default)]
+pub struct Walked {
+    pub found: Vec<PathBuf>,
+    /// 読めなかったフォルダーの数（権限のないフォルダーなど）。
+    pub unreadable: usize,
 }
 
-/// WinGet が入れる場所（`%LOCALAPPDATA%\Microsoft\WinGet\Packages\voidtools.Everything.Cli_*\es.exe`）。
-fn es_in_winget() -> Option<PathBuf> {
-    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-        .join("Microsoft")
-        .join("WinGet")
-        .join("Packages");
-    fs::read_dir(base)
-        .ok()?
-        .flatten()
-        .filter(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with("voidtools.Everything.Cli_")
-        })
-        .map(|e| e.path().join("es.exe"))
-        .find(|p| p.is_file())
-}
-
-/// 設定 → PATH → WinGet の順に es.exe を探す。見つからなければ `es.exe`（起動時にエラーになる）。
-fn es_exe(cfg: &Config) -> PathBuf {
-    if !cfg.es_path.is_empty() {
-        return PathBuf::from(&cfg.es_path);
-    }
-    es_on_path()
-        .or_else(es_in_winget)
-        .unwrap_or_else(|| PathBuf::from("es.exe"))
-}
-
-/// Everything で `wfn:CACHEDIR.TAG` を探す。索引外の列は使わない（Everything が固まるため）。
-/// es の標準出力は ANSI コードページで日本語が化けるため、UTF-8 で書き出す `-export-json` を使う。
-/// 応答がなければ（`-timeout` と、こちら側の待ち時間の両方で）エラーを返す。
-/// 結果は実行ごとの一時フォルダー `run_dir`（実行の最後に Prunlet で片付ける）へ書き出す。
-pub fn find_with_everything(cfg: &Config, run_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let exe = es_exe(cfg);
-    fs::create_dir_all(run_dir).map_err(|e| format!("{}: {e}", run_dir.display()))?;
-    let out = run_dir.join("es-result.json");
-    let mut child = Command::new(&exe)
-        .args(["-timeout", &cfg.es_timeout_ms.to_string(), "-export-json"])
-        .arg(&out)
-        .arg("wfn:CACHEDIR.TAG")
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("es を起動できません ({}): {e}", exe.display()))?;
-    let deadline = Instant::now() + Duration::from_millis(cfg.es_timeout_ms + 15_000);
-    let status = loop {
-        match child.try_wait().map_err(|e| e.to_string())? {
-            Some(s) => break s,
-            None if Instant::now() > deadline => {
-                let _ = child.kill();
-                // 終了を待ち、直後の一時フォルダーの片付けで es-result.json が掴まれたままにならないようにする。
-                let _ = child.wait();
-                return Err("es が応答しません（待ち時間切れ）".to_string());
+/// `roots` の下を複数スレッドで走査して target を集める。target の内側へは下りない。
+pub fn find_by_walk(roots: &[PathBuf], exclude: &[String]) -> Walked {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_THREADS));
+    let mut out = Walked::default();
+    let mut level: Vec<PathBuf> = roots.to_vec();
+    // 深さごとに、その段のフォルダーをスレッドで分け合う。
+    while !level.is_empty() {
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut seen = Vec::new();
+            while let Some(dir) = level.get(next.fetch_add(1, Ordering::Relaxed)) {
+                if !is_excluded(dir, exclude) {
+                    seen.push((dir, visit(dir)));
+                }
             }
-            None => std::thread::sleep(Duration::from_millis(100)),
-        }
-    };
-    if !status.success() {
-        return Err(format!(
-            "es が失敗しました（終了コード {:?}）。Everything が起動していない可能性があります",
-            status.code()
-        ));
-    }
-    let bytes = fs::read(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    let text =
-        String::from_utf8(bytes).map_err(|e| format!("es の出力が UTF-8 ではありません: {e}"))?;
-    parse_es_output(&text)
-}
-
-/// `roots` の下を走査して CACHEDIR.TAG のあるフォルダーを集める。target の内側へは下りない。
-pub fn find_by_walk(roots: &[PathBuf], exclude: &[String]) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack: Vec<PathBuf> = roots.to_vec();
-    while let Some(dir) = stack.pop() {
-        if is_excluded(&dir, exclude) {
-            continue;
-        }
-        if dir.join("CACHEDIR.TAG").is_file() && is_target_dir(&dir) {
-            out.push(dir);
-            continue;
-        }
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
-            let Ok(md) = e.metadata() else { continue };
-            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-            let link = md.file_type().is_symlink()
-                || md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-            if md.is_dir() && !link && !WALK_SKIP.contains(&name.as_str()) {
-                stack.push(e.path());
+            seen
+        };
+        let seen: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..threads).map(|_| s.spawn(work)).collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("走査スレッドの panic"))
+                .collect()
+        });
+        let mut deeper = Vec::new();
+        for (dir, result) in seen {
+            match result {
+                Ok(Visit::Target) => out.found.push(dir.clone()),
+                Ok(Visit::Dirs(dirs)) => deeper.extend(dirs),
+                Err(_) => out.unreadable += 1,
             }
         }
+        level = deeper;
     }
     out
 }
 
-/// 探索の結果。`candidates` は絞り込む前の件数（Everything が 0 件を返したことの警告に使う）。
-pub struct Discovered {
-    pub targets: Vec<PathBuf>,
-    pub candidates: usize,
+/// 固定ドライブのルート（`C:\` など）。
+fn fixed_drives() -> Vec<PathBuf> {
+    // SAFETY: 引数のない Win32 の呼び出し。
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| mask & (1 << i) != 0)
+        .map(|i| format!("{}:\\", char::from(b'A' + i)))
+        .filter(|root| {
+            let wide: Vec<u16> = root.encode_utf16().chain([0]).collect();
+            // SAFETY: 終端付きの UTF-16 文字列を渡す。
+            unsafe { GetDriveTypeW(wide.as_ptr()) == DRIVE_FIXED }
+        })
+        .map(PathBuf::from)
+        .collect()
 }
 
-/// 探索の入口。`roots` があれば走査、なければ Everything。
-pub fn discover(cfg: &Config, roots: &[PathBuf], run_dir: &Path) -> Result<Discovered, String> {
-    let exclude = expand_excludes(&cfg.exclude, resolve_exclude);
-    let candidates = if roots.is_empty() {
-        find_with_everything(cfg, run_dir)?
+/// 探索の結果。
+pub struct Discovered {
+    pub targets: Vec<PathBuf>,
+    /// 読めずに飛ばしたフォルダーの数。
+    pub unreadable: usize,
+    /// 走査しなかったドライブとその理由。
+    pub skipped_drives: Vec<String>,
+    /// 読めなかったドライブとその理由（掃除できていないので、正常終了にしない）。
+    pub failed_drives: Vec<String>,
+}
+
+/// 探索の入口。`roots` があればその下、なければ固定ドライブ（OS とプログラムの場所を除く）を走査する。
+/// ごみ箱が有効なドライブは、見つけても削除しないので走査しない（クラウドの仮想ドライブなどもここで外れる）。
+pub fn discover(cfg: &Config, roots: &[PathBuf]) -> Result<Discovered, String> {
+    let mut exclude = expand_excludes(&cfg.exclude, resolve_exclude);
+    let (mut skipped_drives, mut failed_drives) = (Vec::new(), Vec::new());
+    let mut usable = Vec::new();
+    if roots.is_empty() {
+        exclude.extend(SYSTEM_DIR_VARS.iter().filter_map(|v| std::env::var(v).ok()));
+        for d in fixed_drives() {
+            if is_excluded(&d, &exclude) {
+                continue;
+            }
+            if trash::volume_trash(&d) == Trash::Enabled {
+                skipped_drives.push(format!("{}: ごみ箱が有効", d.display()));
+            } else if let Err(e) = fs::read_dir(&d) {
+                failed_drives.push(format!("{}: {e}", d.display()));
+            } else {
+                usable.push(d);
+            }
+        }
     } else {
-        find_by_walk(roots, &exclude)
-    };
-    let count = candidates.len();
+        for r in roots {
+            fs::read_dir(r).map_err(|e| format!("{}: {e}", r.display()))?;
+        }
+        usable = roots.to_vec();
+    }
+    let walked = find_by_walk(&usable, &exclude);
     Ok(Discovered {
-        targets: select_targets(candidates, &exclude, resolve_real, is_target_dir),
-        candidates: count,
+        targets: select_targets(walked.found, &exclude, resolve_real, is_target_dir),
+        unreadable: walked.unreadable,
+        skipped_drives,
+        failed_drives,
     })
 }
 

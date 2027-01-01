@@ -35,7 +35,7 @@ fn 走査はcargo製のtagを持つフォルダーだけをtargetとし_内側�
     tag(&b.join("uv/.cache"), UV_TAG); // uv のキャッシュ
     tag(&b.join("web/node_modules/pkg/target"), CARGO_TAG);
     tag(&b.join("repo/.git/x/target"), CARGO_TAG);
-    let found = find_by_walk(std::slice::from_ref(&b), &[]);
+    let found = find_by_walk(std::slice::from_ref(&b), &[]).found;
     let targets = select_targets(found, &[], |p| Some(p.to_path_buf()), is_target_dir);
     assert_eq!(targets, [b.join("a/target")]);
 }
@@ -67,16 +67,38 @@ fn 拡張長の接頭辞を外す_unc対応() {
 }
 
 #[test]
-fn esの出力はcachedirtagの親フォルダーになる() {
-    let json = r#"[{"filename":"D:\\a\\target\\CACHEDIR.TAG"},{"filename":"C:\\テスト\\target\\CACHEDIR.TAG"}]"#;
-    let got = parse_es_output(json).unwrap();
+fn tagが無くてもcargoの情報ファイルと_pがあればtargetとする() {
+    const INFO: &str = r#"{"rustc_fingerprint":1,"outputs":{}}"#;
+    let b = fixture("no-tag");
+    let make = |name: &str, info: &str, lock: bool| {
+        let t = b.join(name);
+        fs::create_dir_all(t.join("debug")).unwrap();
+        fs::write(t.join(".rustc_info.json"), info).unwrap();
+        if lock {
+            fs::write(t.join("debug/.cargo-lock"), "").unwrap();
+        }
+    };
+    make("good/target", INFO, true);
+    make("no-profile/target", INFO, false);
+    make("other-json/target", "{}", true);
+    // `--target-dir .` で成果物が混ざったプロジェクトのルート。下の target は見つける。
+    for (name, mark) in [("app", "Cargo.toml"), ("repo", ".git")] {
+        make(name, INFO, true);
+        fs::write(b.join(name).join(mark), "").unwrap();
+    }
+    make("app/sub/target", INFO, true);
+    // プロジェクトを束ねる親フォルダーに成果物が混ざった場合。
+    make("work", INFO, true);
+    make("work/p/target", INFO, true);
+    fs::write(b.join("work/p/Cargo.toml"), "").unwrap();
+    let mut found = find_by_walk(std::slice::from_ref(&b), &[]).found;
+    found.sort();
     assert_eq!(
-        got,
+        found,
         [
-            PathBuf::from(r"D:\a\target"),
-            PathBuf::from(r"C:\テスト\target")
+            b.join("app/sub/target"),
+            b.join("good/target"),
+            b.join("work/p/target")
         ]
     );
-    assert!(parse_es_output("").unwrap().is_empty());
-    assert!(parse_es_output("x").is_err());
 }

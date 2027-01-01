@@ -1,5 +1,4 @@
-//! 実プロセスの `scopula sweep` を、一時フォルダーの疑似 target と偽の Prunlet で確かめる。
-//! Prunlet の実物は呼ばない（偽物は呼び出しを記録して固定の JSON を返すだけで、何も削除しない）。
+//! 実プロセスの `scopula sweep` を、一時フォルダーの疑似 target だけで確かめる（`--root` を必ず付ける）。
 //! 疑似データは `%TEMP%\scopula-tests\<pid>-<名前>` に作り、テストでは削除しない。
 //! ごみ箱が無効（NukeOnDelete=1）なボリュームでだけ削除に進むため、そうでない環境では
 //! 削除に進む検証を見送る（その旨を標準エラーへ出す）。
@@ -126,36 +125,6 @@ fn assert_blocked(t: &Value) {
     assert_eq!(t["planned_bytes"], 0);
 }
 
-/// 偽の Prunlet を作り、設定へ書く。`body` は cmd の本文（`%*` は引数）。
-fn fake_prunlet(base: &Path, body: &str, extra_cfg: &str) -> PathBuf {
-    let calls = base.join("calls.txt");
-    let fake = base.join("fake.cmd");
-    fs::write(
-        &fake,
-        format!(
-            "@echo off\r\necho %* >> \"{}\"\r\n{body}\r\n",
-            calls.display()
-        ),
-    )
-    .unwrap();
-    write_config(
-        base,
-        &format!(
-            "prunlet_exe = '{}'\nprunlet_config = 'fake-config.json'\n{extra_cfg}",
-            fake.display()
-        ),
-    );
-    calls
-}
-
-fn real(p: &Path) -> String {
-    fs::canonicalize(p)
-        .unwrap()
-        .to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .to_string()
-}
-
 #[test]
 fn dry_runは見送りと削除予定を報告し_cargo以外のタグと_gitの下は無視する() {
     let b = fixture("cli-dry");
@@ -216,17 +185,11 @@ fn cargoがロック中のtargetは見送る() {
 }
 
 #[test]
-fn 実行は偽のprunletへ渡し_状態ごとに数え_一時フォルダーの削除も依頼する() {
+fn 実行は古い成果物と古いログを消し_2回目は何も消さない() {
     let b = fixture("cli-run");
     make_targets(&b);
-    let dir = real(&b.join("old/target/debug/incremental/x"));
-    let response = serde_json::json!({"items": [{"kind": "directory", "path": dir, "status": "permanently_deleted"}]});
-    fs::write(b.join("response.json"), response.to_string()).unwrap();
-    let calls = fake_prunlet(
-        &b,
-        &format!("type \"{}\"", b.join("response.json").display()),
-        "",
-    );
+    write_config(&b, "");
+    put(&b, "home/logs/scopula-2020-01-01.log", 60 * DAY, b"old");
     let out = run_sweep(&b, &[]);
     assert_eq!(
         out.status.code(),
@@ -234,49 +197,53 @@ fn 実行は偽のprunletへ渡し_状態ごとに数え_一時フォルダー�
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    assert!(!b.join("home/logs/scopula-2020-01-01.log").exists());
     let json = parse(&out);
     let old = find(&json, r"old\target");
+    let item = b.join("old/target/debug/incremental/x");
     if trash_blocks(&json) {
         // 削除の経路は src/tests.rs で、判定を差し替えて確かめている。
         assert_blocked(old);
-        assert!(!calls.exists(), "見送ったら Prunlet を呼ばない");
+        assert!(item.exists());
         return;
     }
     assert_eq!(old["deleted_bytes"], 1000, "{old}");
-    assert_eq!(old["statuses"]["permanently_deleted"], 1);
-    assert_eq!(old["statuses"]["recycled"], 0);
-    let recorded = fs::read_to_string(calls).unwrap();
-    assert!(
-        recorded.contains("delete --recursive --paths-file"),
-        "{recorded}"
-    );
-    assert!(recorded.contains("--config fake-config.json"));
+    assert_eq!(old["statuses"]["deleted"], 1);
+    assert!(!item.exists());
+    assert!(b.join("busy/target/debug/incremental/x").exists());
+    let again = parse(&run_sweep(&b, &[]));
+    assert_eq!(again["statuses"]["deleted"], 0);
 }
 
 #[test]
-fn 応答しないprunletは打ち切って結果不明とし_再送しない() {
-    let b = fixture("cli-timeout");
+fn 消せない項目が残れば終了コード3() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let b = fixture("cli-failed");
     make_targets(&b);
-    let calls = fake_prunlet(&b, "ping -n 6 127.0.0.1 >nul", "prunlet_timeout_secs = 1\n");
+    // 警告超過（1）より優先する。
+    write_config(&b, "cap_gib = 0\nwarn_gib = 0\n");
+    let held = File::options()
+        .read(true)
+        .share_mode(1)
+        .open(b.join("old/target/debug/incremental/x/s.bin"))
+        .unwrap();
     let out = run_sweep(&b, &[]);
+    drop(held);
     let json = parse(&out);
-    let old = find(&json, r"old\target");
     if trash_blocks(&json) {
-        assert_blocked(old);
-        assert!(!calls.exists(), "見送ったら Prunlet を呼ばない");
-        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(out.status.code(), Some(1));
         return;
     }
-    assert_eq!(old["statuses"]["ambiguous"], 1, "{old}");
-    assert_eq!(old["deleted_bytes"], 0);
-    assert_eq!(out.status.code(), Some(3), "中断は終了コード 3");
-    assert!(json["aborted"].as_str().unwrap().contains("結果が不明"));
-    let recorded = fs::read_to_string(calls).unwrap();
-    assert_eq!(
-        recorded.matches("--paths-file").count(),
-        1,
-        "削除は1回だけ（再送なし）。中断後は後片付けも呼ばない: {recorded}"
-    );
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(find(&json, r"old\target")["statuses"]["failed"], 1);
+    assert!(new_logs(&b).contains("消し切れません"));
+}
+
+#[test]
+fn 存在しない_rootは終了コード2() {
+    let b = fixture("cli-noroot");
+    write_config(&b, "");
+    assert_eq!(run_sweep(&b, &["--dry-run"]).status.code(), Some(2));
 }
 
 /// `icacls` で Everyone の読み取りを拒否し、Drop で戻す。
@@ -317,7 +284,7 @@ fn 走査で読めない項目があれば見送り_削除は0件() {
         10 * DAY,
         b"x",
     );
-    let calls = fake_prunlet(&b, "echo {}", "");
+    write_config(&b, "");
     let denied = Denied::new(&b.join("old/target/debug/incremental/y/locked"));
     let out = run_sweep(&b, &[]);
     let json = parse(&out);
@@ -328,8 +295,8 @@ fn 走査で読めない項目があれば見送り_削除は0件() {
     assert_eq!(old["unreadable"].as_array().unwrap().len(), 1);
     assert_eq!(old["deleted_bytes"], 0);
     assert_eq!(old["planned_bytes"], 0);
-    assert!(!calls.exists(), "Prunlet を呼ばない");
-    // ACL は Denied の Drop で戻る。疑似データの片付けは Prunlet の手順に任せる。
+    assert!(b.join("old/target/debug/incremental/x/s.bin").exists());
+    // ACL は Denied の Drop で戻る。疑似データの片付けは AGENTS.md の手順に任せる。
 }
 
 #[test]

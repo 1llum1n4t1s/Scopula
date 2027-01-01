@@ -1,5 +1,5 @@
-//! ごみ箱の設定の判定（M3）。Prunlet の削除はごみ箱が有効なら戻せるが、無効（NukeOnDelete=1）なら
-//! 元に戻せない。Scopula は「ごみ箱が無効と確認できたボリューム」だけで削除し、有効・判定不能は見送る。
+//! ごみ箱の設定の判定（M3）。Scopula の削除はごみ箱を経由せず、元に戻せない。
+//! 利用者がごみ箱を無効（NukeOnDelete=1）にしたボリュームだけで削除し、有効・判定不能は見送る。
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;

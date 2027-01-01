@@ -2,7 +2,7 @@ name: Scopula tests
 
 # main への push とすべての PR で、Windows の fmt・clippy・テストを動かす。
 # Linux と macOS は入れない。Scopula は Windows 専用のツールで（Win32 API のレジストリ・ボリューム判定、
-# LockFileEx のロック、Everything、cmd・icacls を使うテスト）、他の OS ではビルドもテストも成り立たないため。
+# LockFileEx のロック、cmd・icacls を使うテスト）、他の OS ではビルドもテストも成り立たないため。
 
 on:
   push:

@@ -252,7 +252,8 @@ pub fn plan_target(
                 }),
         );
     }
-    if let Some(tmp) = root.child("tmp") {
+    // `CACHEDIR.TAG` の無い target は cargo 専用と言い切れないので、`tmp` には触らない。
+    if let Some(tmp) = root.child("tmp").filter(|_| root.cargo_tag) {
         items.extend(
             tmp.children
                 .iter()

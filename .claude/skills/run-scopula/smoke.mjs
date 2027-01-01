@@ -1,6 +1,6 @@
 // Scopula をビルドし、自分で作った疑似 target だけに `sweep --dry-run` を実行して照合する。
 // 使い方: bun --no-env-file .claude/skills/run-scopula/smoke.mjs
-// 安全: 常に --dry-run と --root（疑似 target のみ）を付け、Prunlet は存在しないパスにする。
+// 安全: 常に --dry-run と --root（疑似 target のみ）を付ける。
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -37,7 +37,6 @@ function makeTarget(name) {
 const oldFile = makeTarget("old");
 makeTarget("busy");
 put("busy/target/debug/build/fresh/f", 600);
-put("home/config.toml", 0, `prunlet_exe = '${join(base, "no-such-prunlet.exe")}'\n`);
 
 let failed = 0;
 function run(label, args, code, test) {

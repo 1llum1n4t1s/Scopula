@@ -5,13 +5,12 @@
 //!   ハッシュ世代が溜まり、全ドライブで数百 GiB に達するため、定期実行で古いものだけを消す。
 //!
 //! 設計:
-//!   - 探索は Everything（es.exe）の `wfn:CACHEDIR.TAG`。応答がなければ終了コード 2（`--root` なら走査）。
+//!   - 探索は固定ドライブ（`--root` ならその下）を自分で走査する。
 //!   - target ごとに「全 P の cargo ロックを保持 → 走査し直し → 計画 → 削除 → 解放」を順に行う。
 //!     走査エラーがある・直近2時間に更新がある・ロックが取れない・ごみ箱が有効な target は見送る。
-//!   - 判定は走査済みの木と指紋だけから行う（plan）。削除は Prunlet CLI に任せる（prune）。
-//!     Scopula 自身は何も削除しない。ごみ箱が無効なボリュームでは削除を元に戻せない。
-//!   - Prunlet の結果が不明（打ち切り）になったら、ロックを解放して実行全体を止める（終了コード 3）。
-//!   - 終了コード: 0 正常 / 1 掃除後も警告上限を超える target がある / 2 実行できなかった / 3 中断。
+//!   - 判定は走査済みの木と指紋だけから行う（plan）。削除は remove が行い、元に戻せない。
+//!   - 終了コード: 0 正常 / 1 掃除後も警告上限を超える target がある / 2 実行できなかった、または読めないドライブがある /
+//!     3 消せなかった項目がある（1・2 より優先）。
 //!   - 窓を出さない GUI サブシステム。コンソールから起動したときだけ親のコンソールへ出力する。
 
 #![windows_subsystem = "windows"]
@@ -21,7 +20,7 @@ mod console;
 mod discover;
 mod log;
 mod plan;
-mod prune;
+mod remove;
 mod scan;
 mod trash;
 
@@ -33,7 +32,6 @@ use config::{Config, Limits};
 use log::{Logger, fmt_size};
 use plan::Rule;
 use serde::Serialize;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::SystemTime;
@@ -55,16 +53,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// target を探して古い成果物を Prunlet で削除する。
+    /// target を探して古い成果物を削除する（元に戻せない）。
     Sweep(SweepArgs),
 }
 
 #[derive(clap::Args)]
 struct SweepArgs {
-    /// 何も削除せず、削除予定だけを表示・記録する（古いログも消さない。自分の一時フォルダーは片付ける）。
+    /// 何も削除せず、削除予定だけを表示・記録する（古いログも消さない）。
     #[arg(long)]
     dry_run: bool,
-    /// Everything の代わりに、このフォルダーの下を走査して target を探す（複数指定可）。
+    /// 全固定ドライブの代わりに、このフォルダーの下だけを走査して target を探す（複数指定可）。
     #[arg(long, num_args = 1.., action = clap::ArgAction::Append)]
     root: Vec<PathBuf>,
     /// 結果を JSON で標準出力へ出す。
@@ -86,40 +84,19 @@ struct RuleCount {
     bytes: u64,
 }
 
-/// Prunlet が返した状態ごとの件数。
+/// 削除の結果ごとの件数。
 #[derive(Serialize, Default, Clone)]
 struct Statuses {
-    recycled: u64,
-    permanently_deleted: u64,
+    deleted: u64,
     already_absent: u64,
     failed: u64,
-    ambiguous: u64,
-    other: u64,
 }
 
 impl Statuses {
     fn add(&mut self, other: &Statuses) {
-        self.recycled += other.recycled;
-        self.permanently_deleted += other.permanently_deleted;
+        self.deleted += other.deleted;
         self.already_absent += other.already_absent;
         self.failed += other.failed;
-        self.ambiguous += other.ambiguous;
-        self.other += other.other;
-    }
-
-    fn of(results: &[prune::ItemResult]) -> Statuses {
-        let mut s = Statuses::default();
-        for r in results {
-            match r.status.as_str() {
-                "recycled" => s.recycled += 1,
-                "permanently_deleted" => s.permanently_deleted += 1,
-                "already_absent" => s.already_absent += 1,
-                "failed" => s.failed += 1,
-                "ambiguous" => s.ambiguous += 1,
-                _ => s.other += 1,
-            }
-        }
-        s
     }
 }
 
@@ -130,7 +107,7 @@ struct TargetReport {
     /// 掃除しなかった理由。
     skipped: Option<String>,
     planned_bytes: u64,
-    /// 実行では Prunlet が削除済みと返した量、`--dry-run` では削除予定量。
+    /// 実行では消せた量（一部だけ消せた項目は、消えた分）、`--dry-run` では削除予定量。
     deleted_bytes: u64,
     remaining_bytes: u64,
     scan_errors: u64,
@@ -151,16 +128,7 @@ struct Summary {
     deleted_bytes: u64,
     statuses: Statuses,
     over_warn: Vec<String>,
-    /// 実行を途中で止めた理由（Prunlet の結果が不明になったとき）。
-    aborted: Option<String>,
     targets: Vec<TargetReport>,
-}
-
-/// 結果照合用に、小文字・バックスラッシュ・拡張長接頭辞なしへそろえる。
-fn key(p: &str) -> String {
-    discover::strip_verbatim(p)
-        .replace('/', "\\")
-        .to_ascii_lowercase()
 }
 
 fn empty_report(path: &Path, total: u64) -> TargetReport {
@@ -218,7 +186,6 @@ struct Ctx<'a> {
     cfg: &'a Config,
     limits: Limits,
     dry_run: bool,
-    run_dir: PathBuf,
     logger: &'a Logger,
     /// ボリュームのごみ箱の判定（テストで差し替える。本番は `trash::volume_trash`）。
     trash_of: fn(&Path) -> trash::Trash,
@@ -226,7 +193,7 @@ struct Ctx<'a> {
 
 /// target 1つ分: ロック保持 → 走査し直し → 計画 → 削除 → 解放。
 /// ロックは関数の終わり（エラー・panic を含む）で解放される。
-fn process_target(idx: usize, path: &Path, ctx: &Ctx) -> TargetReport {
+fn process_target(path: &Path, ctx: &Ctx) -> TargetReport {
     // P を見つけるための浅い走査（サイズは要らない）で、全 P のロックを取る。
     let mut shallow_errors = scan::ScanErrors::default();
     let shallow = scan::scan_dir(path, 0, 2, &mut shallow_errors);
@@ -287,53 +254,30 @@ fn process_target(idx: usize, path: &Path, ctx: &Ctx) -> TargetReport {
     if ctx.dry_run {
         r.deleted_bytes = r.planned_bytes;
     } else if !planned.items.is_empty() {
-        apply(idx, &mut r, &planned.items, &trash, ctx);
+        apply(&mut r, path, &planned.items);
     }
     r.remaining_bytes = r.total_bytes.saturating_sub(r.deleted_bytes);
     r
 }
 
-/// 計画した項目を Prunlet で削除し、結果を削除量と状態ごとの件数へ反映する（ロック保持中）。
-/// パスは計画の `PathBuf` をそのまま使い、表示用の文字列から作り直さない。
-fn apply(idx: usize, r: &mut TargetReport, items: &[plan::Item], trash: &trash::Trash, ctx: &Ctx) {
-    // UTF-16 として不正な名前は、置換した別名が削除要求に入らないよう Prunlet へ渡さず failed にする。
-    let (sendable, unsendable): (Vec<&plan::Item>, Vec<&plan::Item>) =
-        items.iter().partition(|i| i.path.to_str().is_some());
-    let paths: Vec<PathBuf> = sendable.iter().map(|i| i.path.clone()).collect();
-    let mut results =
-        prune::delete_paths(ctx.cfg, &ctx.run_dir, &idx.to_string(), &paths, ctx.logger);
-    let status: HashMap<String, &str> = results
-        .iter()
-        .map(|x| (key(&x.path), x.status.as_str()))
-        .collect();
-    r.deleted_bytes = sendable
-        .iter()
-        .filter(|i| {
-            i.path
-                .to_str()
-                .and_then(|p| status.get(&key(p)))
-                .is_some_and(|s| prune::is_deleted(s))
-        })
-        .map(|i| i.bytes)
-        .sum();
-    for i in unsendable {
-        let shown = i.path.display().to_string();
-        ctx.logger.line(&format!(
-            "Prunlet へ渡せない名前のため failed（削除しない）: {shown}"
-        ));
-        r.warnings
-            .push(format!("Prunlet へ渡せない名前のため削除しません: {shown}"));
-        results.push(prune::ItemResult {
-            path: shown,
-            status: "failed".to_string(),
-        });
-    }
-    r.statuses = Statuses::of(&results);
-    if trash.may_delete() && r.statuses.recycled > 0 {
-        r.warnings.push(format!(
-            "ごみ箱が無効のはずが recycled が {} 件ありました",
-            r.statuses.recycled
-        ));
+/// 計画した項目を削除し、結果を削除量と件数へ反映する（ロック保持中）。
+/// 1件の失敗では止めず、残りも消す。パスは計画の `PathBuf` をそのまま使う。
+fn apply(r: &mut TargetReport, root: &Path, items: &[plan::Item]) {
+    for i in items {
+        match remove::remove_item(root, &i.path) {
+            remove::Outcome::Deleted => {
+                r.statuses.deleted += 1;
+                r.deleted_bytes += i.bytes;
+            }
+            remove::Outcome::Absent => r.statuses.already_absent += 1,
+            remove::Outcome::Failed { why, remaining } => {
+                r.statuses.failed += 1;
+                // 残りを数えられなければ、消えた量を 0 とみなす。
+                r.deleted_bytes += i.bytes.saturating_sub(remaining.unwrap_or(i.bytes));
+                r.warnings
+                    .push(format!("消し切れません: {}: {why}", i.path.display()));
+            }
+        }
     }
 }
 
@@ -366,8 +310,8 @@ fn log_target(logger: &Logger, r: &TargetReport, dry_run: bool, warn: u64) {
     if !dry_run && r.skipped.is_none() {
         let s = &r.statuses;
         logger.line(&format!(
-            "  結果: recycled={} permanently_deleted={} already_absent={} failed={} ambiguous={} other={}",
-            s.recycled, s.permanently_deleted, s.already_absent, s.failed, s.ambiguous, s.other
+            "  結果: deleted={} already_absent={} failed={}",
+            s.deleted, s.already_absent, s.failed
         ));
     }
     // dry-run は項目の一覧を標準出力（--json）で見られるので、ログには残さない。
@@ -389,94 +333,71 @@ fn sweep(args: &SweepArgs, home_override: Option<&Path>) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let run_dir = std::env::temp_dir().join("scopula").join(&run_id);
     let mode = if args.dry_run { "dry-run" } else { "実行" };
     logger.line(&format!("開始 ({mode})"));
     for w in cfg.warnings() {
         logger.line(&format!("警告: {w}"));
         eprintln!("警告: {w}");
     }
-    let (code, aborted) = run_sweep(args, &cfg, &logger, &run_dir, &run_id);
-    if aborted {
-        // Prunlet が固まっている可能性があるので、後片付けのために再び呼ばない。
-        logger.line(&format!(
-            "中断のため一時フォルダーを残します: {}",
-            run_dir.display()
-        ));
-        return code;
-    }
-    // 実行用の一時フォルダーと（dry-run 以外は）保持期間を過ぎたログを、Prunlet で1回だけ片付ける。
-    let mut expired = Vec::new();
+    let code = run_sweep(args, &cfg, &logger, &run_id);
     if !args.dry_run {
-        expired = logger.expired_logs(cfg.log_keep_days);
-        // 中断で残った前回までの一時フォルダー（24時間より古いもの）も、同じ呼び出しで片付ける。
-        if let Some(parent) = run_dir.parent() {
-            expired.extend(prune::stale_run_dirs(parent, &run_dir));
+        for p in logger.expired_logs(cfg.log_keep_days) {
+            if let Err(e) = std::fs::remove_file(&p) {
+                logger.line(&format!("古いログを消せません: {}: {e}", p.display()));
+            }
         }
-    }
-    if run_dir.exists() || !expired.is_empty() {
-        prune::cleanup_run_dir(&cfg, &run_dir, &expired, &logger);
     }
     code
 }
 
-/// target を順に処理する。Prunlet の結果が不明（`ambiguous`）になったら、そこで止めて理由を返す。
-/// 途中で強制終了されても削除済みのパスが残るよう、target を処理し終えるたびにログへ書く。
-fn process_all(targets: &[PathBuf], ctx: &Ctx) -> (Vec<TargetReport>, Option<String>) {
+/// target を順に処理する。途中で強制終了されても記録が残るよう、1つ終えるたびにログへ書く。
+fn process_all(targets: &[PathBuf], ctx: &Ctx) -> Vec<TargetReport> {
     let warn = ctx.cfg.warn_bytes();
-    let mut reports = Vec::new();
-    for (idx, t) in targets.iter().enumerate() {
-        let r = process_target(idx, t, ctx);
-        log_target(ctx.logger, &r, ctx.dry_run, warn);
-        let stop = r.statuses.ambiguous > 0;
-        reports.push(r);
-        if stop {
-            let rest = targets.len() - idx - 1;
-            let why = format!(
-                "Prunlet の結果が不明のため中断しました（{} で {} 件、残り {rest} target は未処理）",
-                targets[idx].display(),
-                reports[idx].statuses.ambiguous
-            );
-            return (reports, Some(why));
-        }
-    }
-    (reports, None)
+    targets
+        .iter()
+        .map(|t| {
+            let r = process_target(t, ctx);
+            log_target(ctx.logger, &r, ctx.dry_run, warn);
+            r
+        })
+        .collect()
 }
 
-/// 返す値は終了コードと、中断したか。
-fn run_sweep(
-    args: &SweepArgs,
-    cfg: &Config,
-    logger: &Logger,
-    run_dir: &Path,
-    run_id: &str,
-) -> (ExitCode, bool) {
-    let found = match discover::discover(cfg, &args.root, run_dir) {
+fn run_sweep(args: &SweepArgs, cfg: &Config, logger: &Logger, run_id: &str) -> ExitCode {
+    let found = match discover::discover(cfg, &args.root) {
         Ok(t) => t,
         Err(e) => {
             logger.line(&format!("target を探せません: {e}"));
             eprintln!("target を探せません: {e}");
-            return (ExitCode::from(2), false);
+            return ExitCode::from(2);
         }
     };
-    if args.root.is_empty() && found.candidates == 0 {
-        logger.line("警告: Everything の結果が 0 件です（索引が空か、検索が失敗している可能性）");
+    logger.line(&format!(
+        "target {} 件（読めずに飛ばしたフォルダー {} 件）",
+        found.targets.len(),
+        found.unreadable
+    ));
+    for d in &found.skipped_drives {
+        logger.line(&format!("走査しないドライブ: {d}"));
+        eprintln!("走査しないドライブ: {d}");
     }
-    logger.line(&format!("target {} 件", found.targets.len()));
+    for d in &found.failed_drives {
+        logger.line(&format!("読めないドライブ: {d}"));
+        eprintln!("読めないドライブ: {d}");
+    }
+    if found.targets.is_empty() {
+        logger.line("警告: target が1つも見つかりません");
+        eprintln!("警告: target が1つも見つかりません");
+    }
     let ctx = Ctx {
         cfg,
         limits: cfg.limits(),
         dry_run: args.dry_run,
-        run_dir: run_dir.to_path_buf(),
         logger,
         trash_of: trash::volume_trash,
     };
     let warn = cfg.warn_bytes();
-    let (reports, aborted) = process_all(&found.targets, &ctx);
-    if let Some(why) = &aborted {
-        logger.line(&format!("中断: {why}"));
-        eprintln!("中断: {why}");
-    }
+    let reports = process_all(&found.targets, &ctx);
     let mut statuses = Statuses::default();
     reports.iter().for_each(|r| statuses.add(&r.statuses));
     let over_warn: Vec<String> = reports
@@ -492,30 +413,28 @@ fn run_sweep(
         deleted_bytes: reports.iter().map(|r| r.deleted_bytes).sum(),
         statuses,
         over_warn,
-        aborted: aborted.clone(),
         targets: reports,
     };
     logger.line(&format!(
-        "終了 target={} 合計={} 削除{}={} recycled={} permanently_deleted={} failed={} ambiguous={} 警告超過={}",
+        "終了 target={} 合計={} 削除{}={} deleted={} failed={} 警告超過={}",
         summary.targets.len(),
         fmt_size(summary.total_bytes),
         if args.dry_run { "予定" } else { "" },
         fmt_size(summary.deleted_bytes),
-        summary.statuses.recycled,
-        summary.statuses.permanently_deleted,
+        summary.statuses.deleted,
         summary.statuses.failed,
-        summary.statuses.ambiguous,
         summary.over_warn.len()
     ));
     print_summary(&summary, args.json);
-    let code = if aborted.is_some() {
+    if summary.statuses.failed > 0 {
         ExitCode::from(3)
+    } else if !found.failed_drives.is_empty() {
+        ExitCode::from(2)
     } else if summary.over_warn.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
-    };
-    (code, aborted.is_some())
+    }
 }
 
 fn rule_line(r: &TargetReport) -> String {

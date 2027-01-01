@@ -58,27 +58,8 @@ pub struct Config {
     /// （区切り境界での接頭辞一致、大小文字は区別しない）。書いたままの形と、存在すれば実体のパス
     /// （ジャンクション・subst・8.3 短縮名を解決した形）の両方で照合する。
     pub exclude: Vec<String>,
-    /// es.exe のパス。空なら PATH 上の `es.exe`、なければ WinGet の既定位置
-    /// （`%LOCALAPPDATA%\Microsoft\WinGet\Packages\voidtools.Everything.Cli_*`）。
-    pub es_path: String,
-    /// es.exe の応答待ち（ミリ秒）。
-    pub es_timeout_ms: u64,
-    pub prunlet_exe: String,
-    pub prunlet_config: String,
-    /// Prunlet の1回の削除に渡す件数（上限 1024）。
-    pub prunlet_batch: usize,
-    /// Prunlet 1回の呼び出しの打ち切り（秒）。超えたら `ambiguous` として記録し、再送しない。
-    pub prunlet_timeout_secs: u64,
-    /// この日数より古いログを Prunlet で消す。
+    /// この日数より古いログを消す。
     pub log_keep_days: u64,
-}
-
-/// 環境変数 `var` のフォルダーに `rest` を足したパス。環境変数が無ければ `rest` だけ（実行時に失敗する）。
-fn env_path(var: &str, rest: &str) -> String {
-    match std::env::var_os(var) {
-        Some(base) => PathBuf::from(base).join(rest).display().to_string(),
-        None => rest.to_string(),
-    }
 }
 
 impl Default for Config {
@@ -94,12 +75,6 @@ impl Default for Config {
             cap_gib: 80,
             warn_gib: 100,
             exclude: Vec::new(),
-            es_path: String::new(),
-            es_timeout_ms: 60_000,
-            prunlet_exe: env_path("LOCALAPPDATA", r"PrunletApp\current\prunlet.exe"),
-            prunlet_config: env_path("USERPROFILE", r".local\Prunlet\config.json"),
-            prunlet_batch: 1000,
-            prunlet_timeout_secs: 600,
             log_keep_days: 30,
         }
     }

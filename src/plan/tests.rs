@@ -1,5 +1,5 @@
 //! R1〜R6 の選別を、一時フォルダーに作った疑似 target（実ファイルと更新時刻）で確かめる。
-//! 疑似 target は `%TEMP%\scopula-tests\<pid>-<時刻>-<名前>` に作り、テストでは削除しない（後で Prunlet で消す）。
+//! 疑似 target は `%TEMP%\scopula-tests\<pid>-<時刻>-<名前>` に作り、テストでは削除しない。
 
 use super::*;
 use crate::scan::{
@@ -420,12 +420,16 @@ fn r2とr4は7日と3日で分かれる() {
     lock(&b, "release", DAY);
     put(&b, "release/incremental/a-1/f", 8 * DAY, 10);
     put(&b, "release/incremental/b-2/f", 6 * DAY, 10);
+    put_str(&b, "CACHEDIR.TAG", 30 * DAY, CARGO_TAG);
     put(&b, "tmp/old/f", 4 * DAY, 10);
     put(&b, "tmp/new/f", DAY, 10);
     assert_eq!(
         names(&b, u64::MAX),
         ["R2 release/incremental/a-1", "R4 tmp/old"]
     );
+    // タグの無い target では、利用者のものかもしれない tmp に触らない。
+    fs::remove_file(b.join("CACHEDIR.TAG")).unwrap();
+    assert_eq!(names(&b, u64::MAX), ["R2 release/incremental/a-1"]);
 }
 
 #[test]

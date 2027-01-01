@@ -59,12 +59,6 @@ $configTemplate = @'
 # cap_gib = 80            # R5 の上限
 # warn_gib = 100          # 掃除後もこれを超えると終了コード 1（cap_gib 以上にする）
 # exclude = ['D:\cargo-home\registry']   # 探索から外すフォルダー
-# es_path = ''            # es.exe の場所（空なら PATH、なければ WinGet の既定位置）
-# es_timeout_ms = 60000
-# prunlet_exe = 'C:\path\to\prunlet.exe'      # 既定は %LOCALAPPDATA%\PrunletApp\current\prunlet.exe
-# prunlet_config = 'C:\path\to\config.json'   # 既定は %USERPROFILE%\.local\Prunlet\config.json
-# prunlet_batch = 1000
-# prunlet_timeout_secs = 600
 # log_keep_days = 30
 '@
 
